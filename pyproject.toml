@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smtpaudit"
+version = "1.0.0"
+description = "Audit internal mail servers — Exchange, Postfix, Exim, Sendmail, printers' and applications' relays — for open relaying, user enumeration, unauthenticated internal sender spoofing, missing STARTTLS, the internal names an AUTH NTLM challenge leaks, and vulnerable versions, without ever sending a message."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "BegdeBekir"}]
+keywords = ["pentest", "security", "network", "smtp", "open-relay", "vrfy", "user-enumeration", "exchange", "exim", "postfix"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/BegdeBekir/SMTPAudit"
+Issues = "https://github.com/BegdeBekir/SMTPAudit/issues"
+
+[project.scripts]
+smtpaudit = "smtpaudit.cli:main"
+
+[tool.setuptools]
+packages = ["smtpaudit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
