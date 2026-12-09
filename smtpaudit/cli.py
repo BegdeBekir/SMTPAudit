@@ -10,9 +10,11 @@ import os
 import re
 import socket
 import ssl
+import threading
 
 from . import __version__
 from . import _core as core
+from . import _dns as dns
 from . import _eol as eol
 from . import _ntlm as ntlm
 from . import _services as services
@@ -138,7 +140,8 @@ def audit(target, args):
         F.append(core.Finding(host, port, check, title, sev, detail, ev, fix))
 
     row = {"host": host, "port": port, "banner": "", "software": "", "starttls": "", "auth": "", "relay": "", "user_enum": "",
-           "spoofing": "", "ntlm_name": ""}
+           "spoofing": "", "ntlm_name": "", "auth_tls": "", "spf": "", "dmarc": ""}
+    domain = (args.domain or "").lower()
     try:
         code, banner = c.reply()
         if code != 220:
@@ -227,6 +230,14 @@ def audit(target, args):
     if not row["banner"]:
         return None
 
+    # the same AUTH / relay questions inside STARTTLS: some servers loosen their rules once the session is encrypted
+    if row["starttls"] == "yes" and not args.no_tls_rerun:
+        tls_checks(host, port, args, domain, row, add, hp)
+
+    # SPF / DMARC for the mail domain, once per domain
+    if domain and args.dns and not args.no_dmarc:
+        policy_findings(domain, args, row, add)
+
     p, v = services._match(services._SMTP, row["banner"])
     row["software"] = ("%s %s" % (p, v)).strip()
     if p and v:
@@ -244,6 +255,84 @@ def audit(target, args):
                 add("smtp-eol", "medium", "End-of-life mail server: %s %s" % (a.product, v), a.reason + ".", {"banner": row["banner"]},
                     "Upgrade to a supported release.")
     return [row], F
+
+
+def tls_checks(host, port, args, domain, row, add, hp):
+    try:
+        c = SMTP(host, port, args.timeout, args.helo)
+    except (OSError, ssl.SSLError) as e:
+        core.debug("%s tls: %s" % (hp, e))
+        return
+    try:
+        if c.reply()[0] != 220:
+            return
+        c.ehlo()
+        if not c.starttls(host):
+            row["auth_tls"] = "(STARTTLS refused)"
+            return
+        _, caps = c.ehlo()
+        up = [x.upper() for x in caps]
+        auth = sorted({m for x in up if x.startswith(("AUTH ", "AUTH=")) for m in re.split(r"[ =]", x, maxsplit=1)[1].split()})
+        row["auth_tls"] = " ".join(auth)
+        if not args.no_relay and not row["relay"].startswith("OPEN"):
+            relayed = []
+            for name, frm, to in relay_tests(domain, args.relay_to):
+                code, _ = c.cmd("MAIL FROM:<%s>" % frm)
+                if accepted(code):
+                    code2, text2 = c.cmd("RCPT TO:<%s>" % to)
+                    if accepted(code2):
+                        relayed.append({"test": name, "from": frm, "to": to, "reply": text2.splitlines()[-1][:120]})
+                c.cmd("RSET")
+            if relayed:
+                row["relay"] = "OPEN in TLS (%d)" % len(relayed)
+                add("smtp-open-relay", "high", "Open mail relay (inside STARTTLS)", "%s refuses to relay on the plain session but accepts "
+                    "unauthenticated mail for external domains once STARTTLS is up (%s). DATA was not sent." % (
+                        hp, ", ".join(r["test"] for r in relayed)), {"accepted": relayed, "tls": True},
+                    "Relay only for authenticated users; TLS is not authentication (Postfix: smtpd_relay_restrictions without "
+                    "permit_tls_clientcerts for unknown clients; Exchange receive connector permissions).")
+    except (OSError, ssl.SSLError, ValueError) as e:
+        core.debug("%s tls: %s" % (hp, e))
+    finally:
+        c.close()
+
+
+_POLICY_DONE: set = set()
+_POLICY_LOCK = threading.Lock()
+
+
+def txt_records(server: str, name: str, timeout: float):
+    m = dns.resolve(server, name, dns.TXT, timeout)
+    if m is None:
+        return None
+    return ["".join(rr.data) for rr in m.answers if rr.type == dns.TXT and isinstance(rr.data, list)]
+
+
+def policy_findings(domain, args, row, add):
+    with _POLICY_LOCK:
+        first = domain not in _POLICY_DONE
+        _POLICY_DONE.add(domain)
+    spf = txt_records(args.dns, domain, args.timeout)
+    dmarc = txt_records(args.dns, "_dmarc." + domain, args.timeout)
+    if spf is None or dmarc is None:
+        core.debug("%s: no answer from %s for SPF / DMARC" % (domain, args.dns))
+        return
+    spf_rec = next((t for t in spf if t.lower().startswith("v=spf1")), "")
+    dmarc_rec = next((t for t in dmarc if t.lower().startswith("v=dmarc1")), "")
+    m = re.search(r"(?:^|;)[ ]*p[ ]*=[ ]*(\w+)", dmarc_rec, re.I)
+    policy = m.group(1).lower() if m else ""
+    row["spf"] = spf_rec[:80] or "none"
+    row["dmarc"] = ("p=" + policy) if dmarc_rec else "none"
+    if not first:
+        return
+    if not spf_rec:
+        add("smtp-no-spf", "low", "No SPF record for %s" % domain, "%s publishes no SPF record (asked %s): receivers cannot tell which "
+            "servers may send its mail, which helps spoofed internal mail look genuine." % (domain, args.dns),
+            {"domain": domain, "dns": args.dns}, "Publish an SPF record listing the organisation's mail servers, ending in -all.")
+    if not dmarc_rec or policy in ("none", ""):
+        add("smtp-weak-dmarc", "low", "DMARC %s for %s" % ("missing" if not dmarc_rec else "policy p=none", domain),
+            "%s %s: spoofed mail from the domain is not rejected or quarantined by receivers that check DMARC." % (
+                domain, "publishes no DMARC record" if not dmarc_rec else "publishes DMARC with p=none (monitoring only)"),
+            {"domain": domain, "dmarc": dmarc_rec}, "Publish _dmarc.%s with p=quarantine or p=reject once SPF / DKIM are aligned." % domain)
 
 
 def enumerate_users(c: SMTP, domain: str, users: list) -> dict:
@@ -316,6 +405,9 @@ def parser():
     g.add_argument("--no-spoof", action="store_true", help="skip the internal-sender test")
     g.add_argument("--no-ntlm", action="store_true", help="do not request an NTLM challenge")
     g.add_argument("--no-tls-finding", action="store_true", help="do not report missing STARTTLS")
+    g.add_argument("--no-tls-rerun", action="store_true", help="do not repeat the AUTH / relay checks inside STARTTLS")
+    g.add_argument("--dns", metavar="SERVER", help="DNS server (a DC) for the SPF / DMARC lookups of the mail domain")
+    g.add_argument("--no-dmarc", action="store_true", help="skip the SPF / DMARC lookups")
     g.add_argument("--connect-timeout", type=float, default=2.0, help="TCP connect timeout (default 2)")
     p.set_defaults(timeout=8.0, concurrency=32)
     return p

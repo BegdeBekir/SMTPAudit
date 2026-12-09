@@ -105,7 +105,8 @@ class FakeSMTP:
 
 def args(**kw):
     a = argparse.Namespace(timeout=3.0, connect_timeout=2.0, helo="smtpaudit.local", tls=False, domain=None, relay_to="relaytest@example.com",
-                           spoof_from="ceo", users=None, no_relay=False, no_enum=False, no_spoof=False, no_ntlm=False, no_tls_finding=False)
+                           spoof_from="ceo", users=None, no_relay=False, no_enum=False, no_spoof=False, no_ntlm=False, no_tls_finding=False,
+                           no_tls_rerun=False, dns=None, no_dmarc=False)
     a.__dict__.update(kw)
     return a
 
@@ -222,3 +223,124 @@ def test_not_smtp_and_closed():
 def test_parser():
     a = cli.parser().parse_args(["10.0.0.1", "--users", "a, b", "--domain", "corp.local"])
     assert a.users == ["a", "b"] and a.domain == "corp.local" and a.ports == [25, 587]
+
+
+# --- final pass: checks inside STARTTLS, SPF / DMARC ---------------------------------------------------------------------
+import os as _os
+import shutil as _shutil
+import ssl as _ssl
+import subprocess as _sp
+import tempfile as _tf
+
+import pytest as _pytest
+
+
+def _server_ctx():
+    exe = _shutil.which("openssl")
+    if not exe:
+        _pytest.skip("openssl not available to make a throwaway test certificate")
+    d = _tf.mkdtemp()
+    key, crt = _os.path.join(d, "k.pem"), _os.path.join(d, "c.pem")
+    if _sp.run([exe, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "1", "-subj", "/CN=t"],
+               capture_output=True).returncode:
+        _pytest.skip("openssl could not make a certificate")
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(crt, key)
+    return ctx
+
+
+class TLSRelaySMTP:
+    """Refuses relay on plain sessions, relays once STARTTLS is up; AUTH only inside TLS."""
+
+    def __init__(self):
+        self.ctx = _server_ctx()
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.session, args=(c,), daemon=True).start()
+
+    def session(self, c):
+        c.settimeout(5)
+        tls = False
+        crlf = bytes([13, 10])
+        send = lambda s: c.sendall(s.encode() + crlf)  # noqa: E731
+        send("220 mail.corp.local ESMTP Postfix")
+        f = c.makefile("rb")
+        try:
+            while True:
+                raw = f.readline()
+                if not raw:
+                    return
+                up = raw.decode().strip().upper()
+                if up.startswith("EHLO"):
+                    caps = ["250-mail", "250-PIPELINING"] + (["250 AUTH PLAIN LOGIN"] if tls else ["250 STARTTLS"])
+                    c.sendall(crlf.join(x.encode() for x in caps) + crlf)
+                elif up == "STARTTLS":
+                    send("220 2.0.0 Ready to start TLS")
+                    c = self.ctx.wrap_socket(c, server_side=True)
+                    f = c.makefile("rb")
+                    tls = True
+                elif up.startswith("MAIL FROM"):
+                    send("250 2.1.0 Ok")
+                elif up.startswith("RCPT TO"):
+                    send("250 2.1.5 Ok" if tls else "554 5.7.1 Relay access denied")
+                elif up.startswith("RSET"):
+                    send("250 2.0.0 Ok")
+                elif up.startswith("QUIT"):
+                    send("221 bye")
+                    return
+                else:
+                    send("502 5.5.2 Error")
+        except (OSError, _ssl.SSLError):
+            pass
+        finally:
+            c.close()
+
+    def close(self):
+        self.sock.close()
+
+
+def test_relay_only_inside_starttls():
+    srv = TLSRelaySMTP()
+    try:
+        res = cli.audit(core.Target("127.0.0.1", srv.port), args(no_enum=True, no_spoof=True))
+        row = res[0][0]
+        c = {f.check: f for f in res[1]}
+        assert row["relay"].startswith("OPEN in TLS") and c["smtp-open-relay"].evidence["tls"] is True
+        assert row["auth_tls"] == "LOGIN PLAIN" and row["auth"] == ""
+    finally:
+        srv.close()
+
+
+def test_spf_dmarc(monkeypatch):
+    answers = {"corp.local": ["v=spf1 mx -all"], "_dmarc.corp.local": ["v=DMARC1; p=none; rua=mailto:d@corp.local"]}
+    monkeypatch.setattr(cli, "txt_records", lambda server, name, t: answers.get(name, []))
+    cli._POLICY_DONE.clear()
+    srv = FakeSMTP()
+    try:
+        res = cli.audit(core.Target("127.0.0.1", srv.port), args(domain="corp.local", dns="10.0.0.1", no_enum=True, no_tls_rerun=True))
+        c = {f.check: f for f in res[1]}
+        assert "smtp-weak-dmarc" in c and "smtp-no-spf" not in c and res[0][0]["dmarc"] == "p=none"
+        res = cli.audit(core.Target("127.0.0.1", srv.port), args(domain="corp.local", dns="10.0.0.1", no_enum=True, no_tls_rerun=True))
+        assert "smtp-weak-dmarc" not in {f.check for f in res[1]}       # once per domain
+    finally:
+        srv.close()
+    cli._POLICY_DONE.clear()
+    answers["_dmarc.corp.local"] = ["v=DMARC1; p=reject"]
+    answers["corp.local"] = []
+    srv = FakeSMTP()
+    try:
+        c = {f.check for f in cli.audit(core.Target("127.0.0.1", srv.port), args(domain="corp.local", dns="10.0.0.1", no_enum=True,
+                                                                                    no_tls_rerun=True))[1]}
+        assert "smtp-no-spf" in c and "smtp-weak-dmarc" not in c
+    finally:
+        srv.close()
