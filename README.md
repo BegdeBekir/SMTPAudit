@@ -4,6 +4,10 @@
 
 **Audit internal mail servers — Exchange, Postfix, Exim, Sendmail, printers' and applications' relays — for open relaying, user enumeration, unauthenticated internal sender spoofing, missing STARTTLS, the internal names an AUTH NTLM challenge leaks, and vulnerable versions, without ever sending a message.**
 
+![SMTPAudit — a real run](docs/demo.svg)
+
+<sub>A real run, recorded for this README — where it ran is in the window title and under [Tested against](#tested-against).</sub>
+
 When STARTTLS is offered, a second session upgrades and repeats the AUTH listing and the relay test: a server that
 relays only for encrypted sessions is still an open relay (TLS is not authentication).
 
